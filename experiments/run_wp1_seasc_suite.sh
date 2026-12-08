@@ -10,7 +10,6 @@ export OMP_NUM_THREADS=4
 export MKL_NUM_THREADS=4
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
-export LLM_MAX_CONCURRENT_REQUESTS="${LLM_MAX_CONCURRENT_REQUESTS:-6}"
 export LLM_RETRY_ATTEMPTS="${LLM_RETRY_ATTEMPTS:-12}"
 
 run_mmlu() {
@@ -22,11 +21,12 @@ run_mmlu() {
     return 0
   fi
   echo "[START $(date -u +%H:%M:%S)] MMLU $arm"
+  LLM_MAX_CONCURRENT_REQUESTS="${MMLU_CONCURRENCY:-14}" \
   "$PY" experiments/run_seasc_mmlu.py \
     --arm_name "$arm" \
     --model Qwen/Qwen3-14B \
     --limit_questions 153 \
-    --batch_size 6 \
+    --batch_size 14 \
     --out_json "$out" \
     "$@" > "$log" 2>&1
   echo "[DONE  $(date -u +%H:%M:%S)] MMLU $arm"
@@ -41,11 +41,12 @@ run_aqua() {
     return 0
   fi
   echo "[START $(date -u +%H:%M:%S)] AQuA $arm"
+  LLM_MAX_CONCURRENT_REQUESTS="${AQUA_CONCURRENCY:-10}" \
   "$PY" experiments/run_seasc_aqua.py \
     --arm_name "$arm" \
     --model Qwen/Qwen3-14B \
     --limit_questions 254 \
-    --batch_size 6 \
+    --batch_size 10 \
     --out_json "$out" \
     "$@" > "$log" 2>&1
   echo "[DONE  $(date -u +%H:%M:%S)] AQuA $arm"
