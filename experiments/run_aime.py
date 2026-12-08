@@ -4,6 +4,7 @@ import copy
 import json
 import math
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -56,20 +57,43 @@ def add_taylor_prune_argument(parser: argparse.ArgumentParser, dataset_name: str
                             f"Enable {dataset_name.upper()} Taylor Pruning during AgentPrune "
                             f"training (every {TAYLOR_PRUNE_EVERY} iterations, ratio {TAYLOR_PRUNE_RATIO})."
                         ))
+    parser.add_argument(
+        "--prune_criterion",
+        type=str,
+        default=None,
+        choices=["taylor", "magnitude", "random"],
+        help=(
+            f"Matched-retention pruning importance criterion for {dataset_name.upper()} "
+            f"(every {TAYLOR_PRUNE_EVERY} iterations, ratio {TAYLOR_PRUNE_RATIO})."
+        ),
+    )
 
 
 def configure_taylor_prune(graph: Graph, args, dataset_name: str) -> None:
-    if not getattr(args, "taylor_prune", False):
+    criterion = getattr(args, "prune_criterion", None)
+    enabled = bool(getattr(args, "taylor_prune", False)) or (criterion is not None)
+    if not enabled:
         return
+    crit = (criterion or "taylor").strip().lower()
     graph.use_taylor_prune = True
+    graph.prune_criterion = crit
     graph.taylor_prune_ratio = TAYLOR_PRUNE_RATIO
     graph.taylor_prune_ema = False
     graph.taylor_prune_ema_decay = TAYLOR_PRUNE_EMA_DECAY
+    if getattr(args, "seed", None) is not None:
+        device = (
+            graph.spatial_masks[0].device
+            if isinstance(graph.spatial_masks, torch.nn.ParameterList)
+            else graph.spatial_masks.device
+        )
+        rng = torch.Generator(device=device)
+        rng.manual_seed(int(args.seed))
+        graph._prune_rng = rng
     args.imp_per_iterations = TAYLOR_PRUNE_EVERY
     args.pruning_rate = TAYLOR_PRUNE_RATIO
     print(
-        f"{dataset_name.upper()} Taylor Pruning enabled: "
-        f"every={TAYLOR_PRUNE_EVERY}, ratio={TAYLOR_PRUNE_RATIO}"
+        f"{dataset_name.upper()} Matched-Retention Pruning enabled: "
+        f"criterion={crit}, every={TAYLOR_PRUNE_EVERY}, ratio={TAYLOR_PRUNE_RATIO}"
     )
 
 
@@ -185,6 +209,7 @@ def parse_args():
                         help="Enable model thinking mode: true or false")
     parser.add_argument("--llm_thinking_budget", type=int, default=8192,
                         help="Thinking token budget for both Qwen3 and MiniMax-M3 providers")
+    parser.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducibility.")
     add_message_compression_arguments(parser)
     args = parser.parse_args()
     set_message_compression_config(build_message_compression_config_from_args(args))
@@ -655,7 +680,7 @@ def _regularization_loss(graph: Graph, kwargs: Dict[str, Any], args) -> torch.Te
     return loss_s + loss_t + F.relu(frob_loss_s - args.delta) + F.relu(frob_loss_t - args.delta)
 
 
-async def train_agentprune(graph: Graph, dataset: AgentBenchmarkDataset, args, kwargs: Dict[str, Any]) -> None:
+async def train_agentprune(graph: Graph, dataset: AgentBenchmarkDataset, args, kwargs: Dict[str, Any]) -> Dict[str, Any]:
     records = selected_records(dataset, args.train_limit_questions)
     if not records:
         print(f"No {dataset.name.upper()} records selected for AgentPrune training.")
@@ -673,6 +698,7 @@ async def train_agentprune(graph: Graph, dataset: AgentBenchmarkDataset, args, k
     graph.optimized_spatial = args.optimized_spatial
     graph.optimized_temporal = args.optimized_temporal
     loader_index = 0
+    train_usage_start_index = len(TokenUsageRecords.instance().value)
 
     for i_iter in range(args.num_iterations):
         print(f"Train {i_iter + 1}/{args.num_iterations}", 80 * "-")
@@ -795,8 +821,24 @@ async def train_agentprune(graph: Graph, dataset: AgentBenchmarkDataset, args, k
                 if len(temporal_masks) > 0:
                     print("temporal sparsity:", temporal_masks[0].sum() / temporal_masks[0].numel())
 
+    train_records = _usage_records_since(train_usage_start_index)
+    if not graph.diff:
+        spa_ret = float((graph.spatial_masks > 0).sum().item() / graph.spatial_masks.numel())
+        tmp_ret = float((graph.temporal_masks > 0).sum().item() / graph.temporal_masks.numel())
+    else:
+        spa_ret = float((graph.spatial_masks[0] > 0).sum().item() / graph.spatial_masks[0].numel()) if len(graph.spatial_masks) else None
+        tmp_ret = float((graph.temporal_masks[0] > 0).sum().item() / graph.temporal_masks[0].numel()) if len(graph.temporal_masks) else None
+    return {
+        "train_records": len(records),
+        "num_iterations": args.num_iterations,
+        "prune_criterion": getattr(graph, "prune_criterion", "baseline"),
+        "pre_freeze_retention": {"spatial": spa_ret, "temporal": tmp_ret},
+        "llm_usage": _summarize_usage_records(train_records),
+        "llm_usage_by_agent": _summarize_usage_by_agent(train_records),
+    }
 
-async def evaluate(graph: Graph, dataset: AgentBenchmarkDataset, args) -> Dict[str, Any]:
+
+async def evaluate(graph: Graph, dataset: AgentBenchmarkDataset, args, extra_summary: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     records = selected_records(dataset, args.limit_questions)
     result_file = Path(args.result_file) if args.result_file else default_result_file(args, dataset)
     result_file.parent.mkdir(parents=True, exist_ok=True)
@@ -960,6 +1002,8 @@ async def evaluate(graph: Graph, dataset: AgentBenchmarkDataset, args) -> Dict[s
             "llm_usage_by_agent": _summarize_usage_by_agent(_usage_records_since(usage_start_index)),
             "result_file": str(result_file),
         }
+        if extra_summary:
+            summary.update(extra_summary)
         result_file.write_text(json.dumps({"summary": summary, "results": results}, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"Summary: {summary}")
         print_token_stats()
@@ -979,8 +1023,21 @@ async def evaluate(graph: Graph, dataset: AgentBenchmarkDataset, args) -> Dict[s
     }
 
 
+def _set_global_seed(seed: Optional[int]) -> None:
+    if seed is None:
+        return
+    random.seed(int(seed))
+    torch.manual_seed(int(seed))
+    try:
+        import numpy as np
+        np.random.seed(int(seed))
+    except ImportError:
+        pass
+
+
 async def main():
     args = parse_args()
+    _set_global_seed(getattr(args, "seed", None))
     configure_thinking(
         enable_thinking=args.llm_enable_thinking,
         thinking_budget=args.llm_thinking_budget,
@@ -993,6 +1050,8 @@ async def main():
     )
     graph, kwargs = build_graph_with_kwargs(args, dataset)
     configure_taylor_prune(graph, args, "aime")
+    train_summary: Optional[Dict[str, Any]] = None
+    freeze_stats: Optional[Dict[str, Any]] = None
     if not args.dry_run and (args.optimized_spatial or args.optimized_temporal):
         if not (args.train_dataset_path or args.train_split or args.train_data_dir):
             raise ValueError(
@@ -1011,14 +1070,24 @@ async def main():
             dataset_path=args.train_dataset_path,
         )
         print(f"AIME AgentPrune training dataset: {args.train_dataset_path}")
-        await train_agentprune(graph, train_dataset, args, kwargs)
+        train_summary = await train_agentprune(graph, train_dataset, args, kwargs)
         freeze_stats = freeze_graph_for_inference(graph)
         print(f"Frozen graph stats: {json.dumps(freeze_stats, ensure_ascii=False)}")
         print("Final spatial logits:", graph.spatial_logits)
         print("Final temporal logits:", graph.temporal_logits)
         print("Final spatial masks:", graph.spatial_masks)
         print("Final temporal masks:", graph.temporal_masks)
-    summary = await evaluate(graph, dataset, args)
+    summary = await evaluate(
+        graph,
+        dataset,
+        args,
+        extra_summary={
+            "prune_criterion": getattr(graph, "prune_criterion", None),
+            "seed": getattr(args, "seed", None),
+            "train_summary": train_summary,
+            "freeze_stats": freeze_stats,
+        },
+    )
     print(f"Score: {summary}")
 
 

@@ -582,11 +582,14 @@ class Graph(ABC):
         return False
 
     def update_masks(self, pruning_rate: float) -> torch.Tensor:
-        if getattr(self, "use_taylor_prune", False):
+        criterion = getattr(self, "prune_criterion", None)
+        if getattr(self, "use_taylor_prune", False) or criterion in ("taylor", "magnitude", "random"):
             self.last_taylor_prune_stats = self.taylor_prune(
                 pruning_rate=float(getattr(self, "taylor_prune_ratio", pruning_rate)),
                 use_ema=bool(getattr(self, "taylor_prune_ema", False)),
                 ema_decay=float(getattr(self, "taylor_prune_ema_decay", 0.9)),
+                criterion=criterion,
+                rng=getattr(self, "_prune_rng", None),
             )
             return self.spatial_masks, self.temporal_masks
 
@@ -614,11 +617,14 @@ class Graph(ABC):
         return self.spatial_masks, self.temporal_masks
     
     def update_masks_diff(self, pruning_rate: float) -> torch.Tensor:
-        if getattr(self, "use_taylor_prune", False):
+        criterion = getattr(self, "prune_criterion", None)
+        if getattr(self, "use_taylor_prune", False) or criterion in ("taylor", "magnitude", "random"):
             self.last_taylor_prune_stats = self.taylor_prune(
                 pruning_rate=float(getattr(self, "taylor_prune_ratio", pruning_rate)),
                 use_ema=bool(getattr(self, "taylor_prune_ema", False)),
                 ema_decay=float(getattr(self, "taylor_prune_ema_decay", 0.9)),
+                criterion=criterion,
+                rng=getattr(self, "_prune_rng", None),
             )
             return self.spatial_masks, self.temporal_masks
 
@@ -651,66 +657,64 @@ class Graph(ABC):
         # self.temporal_logits_1 = self.temporal_logits.clone()
         return self.spatial_masks, self.temporal_masks
 
-    def taylor_prune(self, pruning_rate: float = 0.1, use_ema: bool = False, ema_decay: float = 0.9) -> Dict[str, Any]:
-        """基于 Taylor 展开 importance = |logit * grad| 的剪枝。
-
-        必须先调用过 ``total_loss.backward()``，否则 ``spatial_logits.grad``
-        为 ``None``，函数会返回空操作。
-
-        参数:
-            pruning_rate: 本次剪掉的"活跃边"比例（0~1）
-            use_ema: 是否对梯度做指数移动平均，缓解单 batch 噪声
-            ema_decay: EMA 平滑系数，0~1，越大越平滑
-
-        返回:
-            统计信息 dict（含剪枝前后活跃边数、各 round 剪了多少边）
-        """
+    def taylor_prune(
+        self,
+        pruning_rate: float = 0.1,
+        use_ema: bool = False,
+        ema_decay: float = 0.9,
+        criterion: Optional[str] = None,
+        rng: Optional[torch.Generator] = None,
+    ) -> Dict[str, Any]:
+        """按统一固定保留率调度与准则（taylor / magnitude / random）执行周期性边剪枝。"""
         if pruning_rate <= 0:
             return {"pruned": 0, "skipped": True, "reason": "non_positive_rate"}
 
-        stats: Dict[str, Any] = {"pruned": 0, "skipped": False, "per_round": []}
+        crit = (criterion or getattr(self, "prune_criterion", None) or "taylor").strip().lower()
+        if crit not in ("taylor", "magnitude", "random"):
+            raise ValueError(f"Unsupported prune criterion: {crit}")
+
+        stats: Dict[str, Any] = {"pruned": 0, "skipped": False, "criterion": crit, "per_round": []}
+
+        def _align_tensor(tensor: torch.Tensor, n_mask: int) -> torch.Tensor:
+            if tensor.numel() < n_mask:
+                pad = torch.zeros(n_mask - tensor.numel(), dtype=tensor.dtype, device=tensor.device)
+                return torch.cat([tensor.detach(), pad])
+            if tensor.numel() > n_mask:
+                return tensor.detach()[:n_mask]
+            return tensor.detach()
 
         def _apply_to_pair(logits: torch.Tensor, masks: torch.Tensor, round_id: Any = None) -> int:
-            """对一对 (logits, masks) 做 Taylor Pruning；返回剪掉的边数。"""
-            if masks is None or logits is None or logits.grad is None:
+            """对一对 (logits, masks) 按指定准则执行同保留率剪枝；返回剪掉的边数。"""
+            if masks is None:
                 return 0
-            # 真实"活跃边"用 masks 维度算
+            if crit in ("taylor", "magnitude") and logits is None:
+                return 0
+            if crit == "taylor" and logits.grad is None:
+                return 0
             n_mask = int(masks.numel())
-            # logits 可能比 masks 短（项目里 spatial 用 20 条潜在边，去掉自环）
-            if logits.numel() < n_mask:
-                # 把 logits pad 到 masks 长度，缺的位置用 0（importance = 0）
-                pad = torch.zeros(n_mask - logits.numel(), dtype=logits.dtype, device=logits.device)
-                logits_full = torch.cat([logits.detach(), pad])
-                grad_full = torch.cat([logits.grad.detach(), pad])
-            elif logits.numel() > n_mask:
-                # 截断到 masks 长度
-                logits_full = logits.detach()[:n_mask]
-                grad_full = logits.grad.detach()[:n_mask]
+            if crit == "random":
+                importance = torch.rand(n_mask, dtype=torch.float32, device=masks.device, generator=rng)
+            elif crit == "magnitude":
+                logits_full = _align_tensor(logits, n_mask)
+                importance = logits_full.abs()
             else:
-                logits_full = logits.detach()
-                grad_full = logits.grad.detach()
+                logits_full = _align_tensor(logits, n_mask)
+                grad_full = _align_tensor(logits.grad, n_mask)
+                if use_ema:
+                    if not hasattr(self, "_taylor_grad_ema"):
+                        self._taylor_grad_ema = {}
+                    key = id(logits)
+                    prev = self._taylor_grad_ema.get(key)
+                    ema = grad_full.clone() if (prev is None or prev.shape != grad_full.shape) else ema_decay * prev + (1.0 - ema_decay) * grad_full
+                    self._taylor_grad_ema[key] = ema.detach().clone()
+                    grad_full = ema
+                importance = (logits_full * grad_full).abs()
 
-            if use_ema:
-                if not hasattr(self, "_taylor_grad_ema"):
-                    self._taylor_grad_ema = {}
-                key = id(logits)
-                prev = self._taylor_grad_ema.get(key)
-                if prev is None or prev.shape != grad_full.shape:
-                    ema = grad_full.clone()
-                else:
-                    ema = ema_decay * prev + (1.0 - ema_decay) * grad_full
-                self._taylor_grad_ema[key] = ema.detach().clone()
-                grad_full = ema
-
-            # importance = |w * grad|
-            importance = (logits_full * grad_full).abs()
-            # 已经被 mask=0 剪掉的边置为 +inf，不参与排序
             importance = importance.masked_fill(masks == 0, float("inf"))
             active = int((masks > 0).sum().item())
             n_prune = int(round(active * pruning_rate))
             if n_prune <= 0 or active <= 1:
                 return 0
-            # argsort 升序，importance 最小的 n_prune 条优先剪
             prune_idx = torch.argsort(importance)[:n_prune]
             masks[prune_idx] = 0
             return int(n_prune)
