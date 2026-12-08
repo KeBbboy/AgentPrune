@@ -82,6 +82,9 @@ ROLE_DESCRIPTIONS = {
     "FinalWriteCode":   "An agent that writes code based on prior analysis.",
     "FinalMajorVote":   "An agent that picks the answer with the most votes among prior opinions.",
     "Solver":           "A general problem solver integrating ideas from multiple expert perspectives.",
+    "Independent Solver": "Independently derives analytical mathematical proofs, algebraic transformations, and step-by-step exact numerical solutions.",
+    "Code Execution Specialist": "Writes and verifies Python scripts to compute numerical results, enumerate edge cases, and validate algebraic formulas via code execution.",
+    "Synthesis Verifier": "Cross-checks candidate answers and intermediate derivations from multiple solvers and tool outputs to resolve discrepancies and verify the final answer.",
 }
 
 

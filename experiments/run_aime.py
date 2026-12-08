@@ -211,6 +211,10 @@ def parse_args():
     parser.add_argument("--llm_thinking_budget", type=int, default=8192,
                         help="Thinking token budget for both Qwen3 and MiniMax-M3 providers")
     parser.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducibility.")
+    parser.add_argument("--eval_compress_messages", type=parse_bool_arg, default=False,
+                        help="Enable message compression during frozen evaluation (auto-enabled when --seasc_enabled true).")
+    parser.add_argument("--load_frozen_masks", type=str, default=None,
+                        help="Optional path to a JSON or log file containing frozen spatial_masks and temporal_masks.")
     add_message_compression_arguments(parser)
     args = parser.parse_args()
     set_message_compression_config(build_message_compression_config_from_args(args))
@@ -899,7 +903,13 @@ async def evaluate(graph: Graph, dataset: AgentBenchmarkDataset, args, extra_sum
                 }
             )
             try:
-                tasks.append(asyncio.create_task(realized_graph.arun(input_dict, args.num_rounds, case=True)))
+                eval_compress = bool(
+                    getattr(args, "eval_compress_messages", False)
+                    or getattr(getattr(realized_graph, "ours_message_config", None), "seasc_enabled", False)
+                )
+                tasks.append(asyncio.create_task(
+                    realized_graph.arun(input_dict, args.num_rounds, case=True, compress_messages=eval_compress)
+                ))
             finally:
                 reset_token_usage_context(context_token)
 
@@ -1037,6 +1047,66 @@ def _set_global_seed(seed: Optional[int]) -> None:
         pass
 
 
+
+def _parse_tensor_list_from_log(log_text: str, marker: str) -> Optional[List[float]]:
+    import re as _re
+    idx = log_text.rfind(marker)
+    if idx < 0:
+        return None
+    sub = log_text[idx: idx + 1500]
+    m = _re.search(r"tensor\(\[([^\]]+)\]", sub, _re.S)
+    if not m:
+        return None
+    vals = [float(x.strip()) for x in m.group(1).replace("\n", " ").split(",") if x.strip()]
+    return vals
+
+
+def load_frozen_masks_into_graph(graph: Graph, path_str: str) -> Dict[str, Any]:
+    """Load frozen spatial & temporal masks from a JSON file or training log."""
+    p = Path(path_str)
+    if not p.exists():
+        raise FileNotFoundError(f"Frozen mask file not found: {path_str}")
+    text = p.read_text(encoding="utf-8", errors="ignore")
+    s_vals: Optional[List[float]] = None
+    t_vals: Optional[List[float]] = None
+    if p.suffix.lower() == ".json":
+        obj = json.loads(text)
+        fm = obj.get("final_masks") or obj.get("summary", {}).get("final_masks") or obj
+        s_vals = fm.get("spatial_masks")
+        t_vals = fm.get("temporal_masks")
+    else:
+        s_vals = _parse_tensor_list_from_log(text, "Final spatial masks:")
+        t_vals = _parse_tensor_list_from_log(text, "Final temporal masks:")
+    if not s_vals or not t_vals:
+        raise ValueError(f"Could not extract spatial_masks/temporal_masks from {path_str}")
+    with torch.no_grad():
+        s_t = torch.tensor(s_vals, dtype=graph.spatial_masks.dtype, device=graph.spatial_masks.device)
+        t_t = torch.tensor(t_vals, dtype=graph.temporal_masks.dtype, device=graph.temporal_masks.device)
+        graph.spatial_masks.copy_(s_t.view_as(graph.spatial_masks))
+        graph.temporal_masks.copy_(t_t.view_as(graph.temporal_masks))
+        graph.spatial_logits.requires_grad_(False)
+        graph.temporal_logits.requires_grad_(False)
+    graph.optimized_spatial = False
+    graph.optimized_temporal = False
+    return {
+        "source": str(p),
+        "spatial_kept": int((graph.spatial_masks > 0).sum().item()),
+        "temporal_kept": int((graph.temporal_masks > 0).sum().item()),
+    }
+
+
+def _export_final_masks(graph: Graph) -> Dict[str, Any]:
+    if isinstance(graph.spatial_masks, torch.nn.ParameterList):
+        return {
+            "spatial_masks": [m.detach().cpu().tolist() for m in graph.spatial_masks],
+            "temporal_masks": [m.detach().cpu().tolist() for m in graph.temporal_masks],
+        }
+    return {
+        "spatial_masks": graph.spatial_masks.detach().cpu().tolist(),
+        "temporal_masks": graph.temporal_masks.detach().cpu().tolist(),
+    }
+
+
 async def main():
     args = parse_args()
     _set_global_seed(getattr(args, "seed", None))
@@ -1054,7 +1124,11 @@ async def main():
     configure_taylor_prune(graph, args, "aime")
     train_summary: Optional[Dict[str, Any]] = None
     freeze_stats: Optional[Dict[str, Any]] = None
-    if not args.dry_run and (args.optimized_spatial or args.optimized_temporal):
+    loaded_masks_info: Optional[Dict[str, Any]] = None
+    if getattr(args, "load_frozen_masks", None):
+        loaded_masks_info = load_frozen_masks_into_graph(graph, args.load_frozen_masks)
+        print(f"Loaded frozen masks: {json.dumps(loaded_masks_info, ensure_ascii=False)}")
+    elif not args.dry_run and (args.optimized_spatial or args.optimized_temporal):
         if not (args.train_dataset_path or args.train_split or args.train_data_dir):
             raise ValueError(
                 "AIME AgentPrune training requires a training dataset. "
@@ -1088,6 +1162,13 @@ async def main():
             "seed": getattr(args, "seed", None),
             "train_summary": train_summary,
             "freeze_stats": freeze_stats,
+            "loaded_masks_info": loaded_masks_info,
+            "final_masks": _export_final_masks(graph),
+            "seasc_enabled": bool(getattr(getattr(graph, "ours_message_config", None), "seasc_enabled", False)),
+            "eval_compress_messages": bool(
+                getattr(args, "eval_compress_messages", False)
+                or getattr(getattr(graph, "ours_message_config", None), "seasc_enabled", False)
+            ),
         },
     )
     print(f"Score: {summary}")
