@@ -7,7 +7,9 @@ import re
 
 from AgentDropout.graph.message_compression import (
     aggregate_node_aware,
+    build_seasc_temporal_info,
     compress_messages_role_aware,
+    seasc_compress_messages,
 )
 from AgentDropout.utils.globals import (
     get_token_usage_context,
@@ -172,6 +174,7 @@ class Node(ABC):
             and (
                 getattr(cfg, "role_aware_compression", False)
                 or getattr(cfg, "node_aware_aggregation", False)
+                or getattr(cfg, "seasc_enabled", False)
             )
         )
 
@@ -230,6 +233,11 @@ class Node(ABC):
         return self._apply_message_compression_hooks(spatial_info)
 
     def get_temporal_info(self, raw_inputs: Any = None)->Dict[str,Any]:
+        cfg = getattr(getattr(self, "graph", None), "ours_message_config", None)
+        if cfg and getattr(cfg, "seasc_enabled", False) and getattr(cfg, "temporal_api_summary", False):
+            belief = build_seasc_temporal_info(self.temporal_predecessors or [])
+            if belief is not None:
+                return belief
         temporal_info = {}
         if self.temporal_predecessors is not None:
             for predecessor in self.temporal_predecessors:
@@ -250,6 +258,11 @@ class Node(ABC):
         return self._apply_message_compression_hooks(temporal_info)
 
     async def aget_temporal_info(self, raw_inputs: Any = None)->Dict[str,Any]:
+        cfg = getattr(getattr(self, "graph", None), "ours_message_config", None)
+        if cfg and getattr(cfg, "seasc_enabled", False) and getattr(cfg, "temporal_api_summary", False):
+            belief = build_seasc_temporal_info(self.temporal_predecessors or [])
+            if belief is not None:
+                return belief
         temporal_info = {}
         if self.temporal_predecessors is not None:
             for predecessor in self.temporal_predecessors:
@@ -275,10 +288,13 @@ class Node(ABC):
         if not cfg or not info:
             return info
 
-        if getattr(cfg, "node_aware_aggregation", False):
-            info = aggregate_node_aware(info, cfg, getattr(self, "role", ""))
-        if getattr(cfg, "role_aware_compression", False):
-            info = compress_messages_role_aware(info, cfg, getattr(self, "role", ""))
+        if getattr(cfg, "seasc_enabled", False):
+            info = seasc_compress_messages(info, cfg, getattr(self, "role", ""))
+        else:
+            if getattr(cfg, "node_aware_aggregation", False):
+                info = aggregate_node_aware(info, cfg, getattr(self, "role", ""))
+            if getattr(cfg, "role_aware_compression", False):
+                info = compress_messages_role_aware(info, cfg, getattr(self, "role", ""))
 
         for payload in info.values():
             if not isinstance(payload, dict) or "output" in payload:

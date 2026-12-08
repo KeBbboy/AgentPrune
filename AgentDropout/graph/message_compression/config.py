@@ -30,6 +30,17 @@ class MessageCompressionConfig:
     # ``"full"``, 严格报错会让所有 node 100% 抛错, Graph 没法产生候选答案).
     strict_unstructured: bool = False
 
+    # SEASC (Submodular & Entropy-Adaptive Semantic Compression) parameters.
+    # Default disabled (False) to preserve full backward compatibility.
+    seasc_enabled: bool = False
+    seasc_alpha: float = 0.5
+    seasc_rho_min: float = 0.25
+    seasc_rho_max: float = 0.75
+    seasc_use_entropy_adaptive: bool = True
+    seasc_fixed_rho: float = 0.45
+    seasc_use_role_weights: bool = True
+    seasc_record_traces: bool = False
+
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
@@ -68,6 +79,16 @@ def add_message_compression_arguments(parser) -> None:
         "--temporal_api_summary", type=parse_bool_arg, default=False,
         help="启用 temporal_api_summary 模块: Graph.arun 每轮末尾按 answer 一致性聚合多智能体输出",
     )
+    parser.add_argument(
+        "--seasc_enabled", type=parse_bool_arg, default=False,
+        help="启用 SEASC 子模优化与分歧熵自适应语义压缩框架",
+    )
+    parser.add_argument("--seasc_alpha", type=float, default=0.5, help="SEASC 覆盖-相关性权衡系数 alpha")
+    parser.add_argument("--seasc_rho_min", type=float, default=0.25, help="SEASC 共识态最小保留率 rho_min")
+    parser.add_argument("--seasc_rho_max", type=float, default=0.75, help="SEASC 分歧态最大保留率 rho_max")
+    parser.add_argument("--seasc_use_entropy_adaptive", type=parse_bool_arg, default=True, help="是否启用分歧熵自适应保留率")
+    parser.add_argument("--seasc_fixed_rho", type=float, default=0.45, help="关闭熵自适应时的固定保留率")
+    parser.add_argument("--seasc_use_role_weights", type=parse_bool_arg, default=True, help="是否启用角色条件权重")
 
 
 def build_message_compression_config_from_args(args) -> MessageCompressionConfig:
@@ -75,6 +96,13 @@ def build_message_compression_config_from_args(args) -> MessageCompressionConfig
         role_aware_compression=args.role_aware_compression,
         node_aware_aggregation=args.node_aware_aggregation,
         temporal_api_summary=args.temporal_api_summary,
+        seasc_enabled=getattr(args, "seasc_enabled", False),
+        seasc_alpha=getattr(args, "seasc_alpha", 0.5),
+        seasc_rho_min=getattr(args, "seasc_rho_min", 0.25),
+        seasc_rho_max=getattr(args, "seasc_rho_max", 0.75),
+        seasc_use_entropy_adaptive=getattr(args, "seasc_use_entropy_adaptive", True),
+        seasc_fixed_rho=getattr(args, "seasc_fixed_rho", 0.45),
+        seasc_use_role_weights=getattr(args, "seasc_use_role_weights", True),
     )
     cfg.validate()
     return cfg

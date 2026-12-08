@@ -35,6 +35,14 @@ from AgentDropout.graph.message_compression.node_aware_aggregation import (
 from AgentDropout.graph.message_compression.temporal_api_summary import (
     apply_temporal_api_summary,
 )
+from AgentDropout.graph.message_compression.seasc import (
+    apply_seasc_temporal_summary,
+    build_seasc_temporal_info,
+    compute_disagreement_entropy,
+    pop_seasc_traces,
+    seasc_compress_messages,
+    submodular_select_indices,
+)
 
 
 __all__ = [
@@ -53,4 +61,11 @@ __all__ = [
     "aggregate_node_aware",
     # --- 模块 3: temporal_api_summary ---
     "apply_temporal_api_summary",
+    # --- SEASC 框架 ---
+    "apply_seasc_temporal_summary",
+    "build_seasc_temporal_info",
+    "compute_disagreement_entropy",
+    "pop_seasc_traces",
+    "seasc_compress_messages",
+    "submodular_select_indices",
 ]

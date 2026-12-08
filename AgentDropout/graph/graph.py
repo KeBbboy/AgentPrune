@@ -9,6 +9,7 @@ from AgentDropout.graph.node import Node
 from AgentDropout.agents.agent_registry import AgentRegistry
 from AgentDropout.graph.message_compression import (
     MessageCompressionConfig,
+    apply_seasc_temporal_summary,
     apply_temporal_api_summary,
     get_message_compression_config,
 )
@@ -541,8 +542,12 @@ class Graph(ABC):
             for node in self.nodes:
                 round_answers[self.nodes[node].role+str(node)] = self.nodes[node].outputs
             all_answers.append(round_answers)
-            await apply_temporal_api_summary(self, self.ours_message_config, round)
-            self.update_memory()
+            if getattr(self.ours_message_config, "seasc_enabled", False):
+                self.update_memory()
+                await apply_seasc_temporal_summary(self, self.ours_message_config, round)
+            else:
+                await apply_temporal_api_summary(self, self.ours_message_config, round)
+                self.update_memory()
         
         # if self.dec_1==False:
         if len(self.potential_spatial_edges)>0:
