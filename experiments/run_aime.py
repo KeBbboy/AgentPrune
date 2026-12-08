@@ -166,6 +166,7 @@ def parse_args():
     parser.add_argument("--lr", type=float, default=0.1, help="AgentPrune learning rate.")
     parser.add_argument("--delta", type=float, default=0.1, help="Regularization margin for fixed masks.")
     parser.add_argument("--batch_size", type=int, default=1)
+    parser.add_argument("--eval_batch_size", type=int, default=None, help="Optional larger batch size during frozen evaluation.")
     parser.add_argument("--agent_names", nargs="+", type=str, default=["BenchmarkAgent"])
     parser.add_argument("--agent_nums", nargs="+", type=int, default=[4])
     parser.add_argument("--num_iterations", type=int, default=10,
@@ -871,10 +872,11 @@ async def evaluate(graph: Graph, dataset: AgentBenchmarkDataset, args, extra_sum
     tool_totals: Dict[str, int] = {tool: 0 for tool in configured_tools}
     tool_token_totals: Dict[str, int] = {tool: 0 for tool in configured_tools}
     agent_tool_totals: Dict[str, Dict[str, Any]] = {}
-    num_batches = int(math.ceil(len(records) / args.batch_size)) if records else 0
+    eval_bs = int(args.eval_batch_size) if getattr(args, "eval_batch_size", None) else int(args.batch_size)
+    num_batches = int(math.ceil(len(records) / eval_bs)) if records else 0
     usage_start_index = len(TokenUsageRecords.instance().value)
 
-    for record_batch in tqdm(iter_batches(records, args.batch_size), total=num_batches):
+    for record_batch in tqdm(iter_batches(records, eval_bs), total=num_batches):
         tasks = []
         task_inputs = []
         sample_run_ids = []
