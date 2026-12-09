@@ -33,8 +33,7 @@ run_gaia_arm() {
       --agent_nums 5 \
       --num_rounds 1 \
       --seed 42 \
-      --batch_size 4 \
-      --eval_batch_size 16 \
+      --batch_size 16 \
       --result_file "$out" \
       "$@" > "$log" 2>&1
   echo "[DONE  $(date -u +%H:%M:%S)] WP3 GAIA $arm"
@@ -57,8 +56,7 @@ run_gpqa_arm() {
       --agent_nums 5 \
       --num_rounds 1 \
       --seed 42 \
-      --batch_size 4 \
-      --eval_batch_size 16 \
+      --batch_size 16 \
       --result_file "$out" \
       "$@" > "$log" 2>&1
   echo "[DONE  $(date -u +%H:%M:%S)] WP3 GPQA $arm"
