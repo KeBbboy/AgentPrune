@@ -21,11 +21,19 @@ from AgentDropout.llm.gpt_chat import configure_thinking, parse_bool_arg
 from AgentDropout.utils.const import AgentPrune_ROOT
 from AgentDropout.utils.globals import CompletionTokens, Cost, PromptTokens, Time, print_token_stats
 from AgentDropout.benchmarks.agent_benchmarks import AgentBenchmarkDataset, BenchmarkRecord, iter_batches
+from AgentDropout.graph.message_compression import (
+    add_message_compression_arguments,
+    build_message_compression_config_from_args,
+    set_message_compression_config,
+)
 from experiments.run_aime import (
+    _export_final_masks,
+    _set_global_seed,
     add_taylor_prune_argument,
     configure_taylor_prune,
     evaluate as evaluate_with_usage,
     freeze_graph_for_inference,
+    load_frozen_masks_into_graph,
     train_agentprune,
 )
 
@@ -92,7 +100,14 @@ def parse_args():
                         help="Enable model thinking mode: true or false")
     parser.add_argument("--llm_thinking_budget", type=int, default=8192,
                         help="Thinking token budget for both Qwen3 and MiniMax-M3 providers")
+    parser.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducibility.")
+    parser.add_argument("--eval_compress_messages", type=parse_bool_arg, default=False,
+                        help="Enable message compression during frozen evaluation (auto-enabled when --seasc_enabled true).")
+    parser.add_argument("--load_frozen_masks", type=str, default=None,
+                        help="Optional path to a JSON or log file containing frozen spatial_masks and temporal_masks.")
+    add_message_compression_arguments(parser)
     args = parser.parse_args()
+    set_message_compression_config(build_message_compression_config_from_args(args))
     if len(args.agent_names) != len(args.agent_nums):
         parser.error("The number of agent names must match the number of agent counts.")
     if args.limit_questions < 0:
@@ -237,12 +252,18 @@ def build_graph_with_kwargs(args, dataset: AgentBenchmarkDataset) -> tuple[Graph
     return graph, kwargs
 
 
-async def evaluate(graph: Graph, dataset: AgentBenchmarkDataset, args) -> Dict[str, Any]:
-    return await evaluate_with_usage(graph, dataset, args)
+async def evaluate(
+    graph: Graph,
+    dataset: AgentBenchmarkDataset,
+    args,
+    extra_summary: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    return await evaluate_with_usage(graph, dataset, args, extra_summary=extra_summary)
 
 
 async def main():
     args = parse_args()
+    _set_global_seed(getattr(args, "seed", None))
     configure_thinking(
         enable_thinking=args.llm_enable_thinking,
         thinking_budget=args.llm_thinking_budget,
@@ -255,7 +276,12 @@ async def main():
     )
     graph, kwargs = build_graph_with_kwargs(args, dataset)
     configure_taylor_prune(graph, args, "gpqa")
-    if not args.dry_run and (args.optimized_spatial or args.optimized_temporal):
+    freeze_stats: Optional[Dict[str, Any]] = None
+    loaded_masks_info: Optional[Dict[str, Any]] = None
+    if getattr(args, "load_frozen_masks", None):
+        loaded_masks_info = load_frozen_masks_into_graph(graph, args.load_frozen_masks)
+        print(f"Loaded frozen masks: {json.dumps(loaded_masks_info, ensure_ascii=False)}")
+    elif not args.dry_run and (args.optimized_spatial or args.optimized_temporal):
         if args.train_dataset_path and not Path(args.train_dataset_path).exists():
             raise FileNotFoundError(
                 f"GPQA AgentPrune training dataset not found: {args.train_dataset_path}. "
@@ -276,7 +302,22 @@ async def main():
         print("Final temporal logits:", graph.temporal_logits)
         print("Final spatial masks:", graph.spatial_masks)
         print("Final temporal masks:", graph.temporal_masks)
-    summary = await evaluate(graph, dataset, args)
+    summary = await evaluate(
+        graph,
+        dataset,
+        args,
+        extra_summary={
+            "seed": getattr(args, "seed", None),
+            "freeze_stats": freeze_stats,
+            "loaded_masks_info": loaded_masks_info,
+            "final_masks": _export_final_masks(graph),
+            "seasc_enabled": bool(getattr(getattr(graph, "ours_message_config", None), "seasc_enabled", False)),
+            "eval_compress_messages": bool(
+                getattr(args, "eval_compress_messages", False)
+                or getattr(getattr(graph, "ours_message_config", None), "seasc_enabled", False)
+            ),
+        },
+    )
     print(f"GPQA Score: {summary}")
 
 

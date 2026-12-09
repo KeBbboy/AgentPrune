@@ -30,8 +30,15 @@ from AgentDropout.utils.globals import (
     set_token_usage_context,
 )
 from AgentDropout.benchmarks.agent_benchmarks import AgentBenchmarkDataset, BenchmarkRecord, iter_batches
+from AgentDropout.graph.message_compression import (
+    add_message_compression_arguments,
+    build_message_compression_config_from_args,
+    set_message_compression_config,
+)
 from experiments.run_aime import (
     _compact_usage_records,
+    _export_final_masks,
+    _set_global_seed,
     _summarize_usage_by_agent,
     _summarize_usage_records,
     _usage_records_for_run,
@@ -39,6 +46,7 @@ from experiments.run_aime import (
     add_taylor_prune_argument,
     configure_taylor_prune,
     freeze_graph_for_inference,
+    load_frozen_masks_into_graph,
     train_agentprune,
 )
 
@@ -105,7 +113,14 @@ def parse_args():
                         help="Enable model thinking mode: true or false")
     parser.add_argument("--llm_thinking_budget", type=int, default=8192,
                         help="Thinking token budget for both Qwen3 and MiniMax-M3 providers")
+    parser.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducibility.")
+    parser.add_argument("--eval_compress_messages", type=parse_bool_arg, default=False,
+                        help="Enable message compression during frozen evaluation (auto-enabled when --seasc_enabled true).")
+    parser.add_argument("--load_frozen_masks", type=str, default=None,
+                        help="Optional path to a JSON or log file containing frozen spatial_masks and temporal_masks.")
+    add_message_compression_arguments(parser)
     args = parser.parse_args()
+    set_message_compression_config(build_message_compression_config_from_args(args))
     if len(args.agent_names) != len(args.agent_nums):
         parser.error("The number of agent names must match the number of agent counts.")
     if args.limit_questions < 0:
@@ -250,7 +265,12 @@ def build_graph_with_kwargs(args, dataset: AgentBenchmarkDataset) -> tuple[Graph
     return graph, kwargs
 
 
-async def evaluate(graph: Graph, dataset: AgentBenchmarkDataset, args) -> Dict[str, Any]:
+async def evaluate(
+    graph: Graph,
+    dataset: AgentBenchmarkDataset,
+    args,
+    extra_summary: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     records = selected_records(dataset, args.limit_questions)
     result_file = Path(args.result_file) if args.result_file else default_result_file(args, dataset)
     result_file.parent.mkdir(parents=True, exist_ok=True)
@@ -309,7 +329,13 @@ async def evaluate(graph: Graph, dataset: AgentBenchmarkDataset, args) -> Dict[s
                 }
             )
             try:
-                tasks.append(asyncio.create_task(realized_graph.arun(input_dict, args.num_rounds, case=True)))
+                eval_compress = bool(
+                    getattr(args, "eval_compress_messages", False)
+                    or getattr(getattr(realized_graph, "ours_message_config", None), "seasc_enabled", False)
+                )
+                tasks.append(asyncio.create_task(
+                    realized_graph.arun(input_dict, args.num_rounds, case=True, compress_messages=eval_compress)
+                ))
             finally:
                 reset_token_usage_context(context_token)
 
@@ -430,11 +456,13 @@ async def evaluate(graph: Graph, dataset: AgentBenchmarkDataset, args) -> Dict[s
         "llm_usage": _summarize_usage_records(_usage_records_since(usage_start_index)),
         "llm_usage_by_agent": _summarize_usage_by_agent(_usage_records_since(usage_start_index)),
         "result_file": str(result_file),
+        **(extra_summary or {}),
     }
 
 
 async def main():
     args = parse_args()
+    _set_global_seed(getattr(args, "seed", None))
     configure_thinking(
         enable_thinking=args.llm_enable_thinking,
         thinking_budget=args.llm_thinking_budget,
@@ -447,7 +475,12 @@ async def main():
     )
     graph, kwargs = build_graph_with_kwargs(args, dataset)
     configure_taylor_prune(graph, args, "gaia")
-    if not args.dry_run and (args.optimized_spatial or args.optimized_temporal):
+    freeze_stats: Optional[Dict[str, Any]] = None
+    loaded_masks_info: Optional[Dict[str, Any]] = None
+    if getattr(args, "load_frozen_masks", None):
+        loaded_masks_info = load_frozen_masks_into_graph(graph, args.load_frozen_masks)
+        print(f"Loaded frozen masks: {json.dumps(loaded_masks_info, ensure_ascii=False)}")
+    elif not args.dry_run and (args.optimized_spatial or args.optimized_temporal):
         if args.train_dataset_path and not Path(args.train_dataset_path).exists():
             raise FileNotFoundError(
                 f"GAIA AgentPrune training dataset not found: {args.train_dataset_path}. "
@@ -468,7 +501,22 @@ async def main():
         print("Final temporal logits:", graph.temporal_logits)
         print("Final spatial masks:", graph.spatial_masks)
         print("Final temporal masks:", graph.temporal_masks)
-    summary = await evaluate(graph, dataset, args)
+    summary = await evaluate(
+        graph,
+        dataset,
+        args,
+        extra_summary={
+            "seed": getattr(args, "seed", None),
+            "freeze_stats": freeze_stats,
+            "loaded_masks_info": loaded_masks_info,
+            "final_masks": _export_final_masks(graph),
+            "seasc_enabled": bool(getattr(getattr(graph, "ours_message_config", None), "seasc_enabled", False)),
+            "eval_compress_messages": bool(
+                getattr(args, "eval_compress_messages", False)
+                or getattr(getattr(graph, "ours_message_config", None), "seasc_enabled", False)
+            ),
+        },
+    )
     print(f"GAIA Score: {summary}")
 
 
