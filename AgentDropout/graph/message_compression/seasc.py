@@ -235,6 +235,13 @@ def seasc_compress_messages(
         rho = rho_min + (rho_max - rho_min) * h_tilde
     else:
         rho = float(getattr(cfg, "seasc_fixed_rho", 0.45))
+    num_active_peers = len(source_roles)
+    min_peers = int(getattr(cfg, "seasc_min_peers_for_entropy", 3))
+    indegree_compensated = False
+    if getattr(cfg, "seasc_indegree_compensate", False) and num_active_peers < min_peers:
+        low_rho_min = float(getattr(cfg, "seasc_low_indegree_rho_min", 0.70))
+        rho = max(rho, min(1.0, low_rho_min))
+        indegree_compensated = True
     k_target = max(1, int(math.ceil(rho * len(sent_pool))))
 
     texts = [s for _, s in sent_pool]
@@ -286,6 +293,8 @@ def seasc_compress_messages(
                 "predecessor_answers": answers,
                 "entropy_h_tilde": round(h_tilde, 4),
                 "adaptive_rho": round(rho, 4),
+                "num_active_peers": num_active_peers,
+                "indegree_compensated": indegree_compensated,
                 "pool_sentences": len(sent_pool),
                 "selected_sentences": len(chosen_idx),
                 "raw_chars": raw_total_chars,

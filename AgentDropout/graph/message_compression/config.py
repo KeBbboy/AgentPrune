@@ -39,6 +39,9 @@ class MessageCompressionConfig:
     seasc_use_entropy_adaptive: bool = True
     seasc_fixed_rho: float = 0.45
     seasc_use_role_weights: bool = True
+    seasc_indegree_compensate: bool = False
+    seasc_low_indegree_rho_min: float = 0.70
+    seasc_min_peers_for_entropy: int = 3
     seasc_record_traces: bool = False
 
     extra: Dict[str, Any] = field(default_factory=dict)
@@ -89,6 +92,9 @@ def add_message_compression_arguments(parser) -> None:
     parser.add_argument("--seasc_use_entropy_adaptive", type=parse_bool_arg, default=True, help="是否启用分歧熵自适应保留率")
     parser.add_argument("--seasc_fixed_rho", type=float, default=0.45, help="关闭熵自适应时的固定保留率")
     parser.add_argument("--seasc_use_role_weights", type=parse_bool_arg, default=True, help="是否启用角色条件权重")
+    parser.add_argument("--seasc_indegree_compensate", type=parse_bool_arg, default=False, help="是否启用低入度稀疏图保留率下界补偿")
+    parser.add_argument("--seasc_low_indegree_rho_min", type=float, default=0.70, help="低入度节点触发补偿时的最小保留率下界")
+    parser.add_argument("--seasc_min_peers_for_entropy", type=int, default=3, help="分歧熵保持非退化分辨率所需的最小前驱数")
 
 
 def build_message_compression_config_from_args(args) -> MessageCompressionConfig:
@@ -103,6 +109,9 @@ def build_message_compression_config_from_args(args) -> MessageCompressionConfig
         seasc_use_entropy_adaptive=getattr(args, "seasc_use_entropy_adaptive", True),
         seasc_fixed_rho=getattr(args, "seasc_fixed_rho", 0.45),
         seasc_use_role_weights=getattr(args, "seasc_use_role_weights", True),
+        seasc_indegree_compensate=getattr(args, "seasc_indegree_compensate", False),
+        seasc_low_indegree_rho_min=getattr(args, "seasc_low_indegree_rho_min", 0.70),
+        seasc_min_peers_for_entropy=getattr(args, "seasc_min_peers_for_entropy", 3),
     )
     cfg.validate()
     return cfg
