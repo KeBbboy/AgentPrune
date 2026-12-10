@@ -67,6 +67,12 @@ def add_taylor_prune_argument(parser: argparse.ArgumentParser, dataset_name: str
             f"(every {TAYLOR_PRUNE_EVERY} iterations, ratio {TAYLOR_PRUNE_RATIO})."
         ),
     )
+    parser.add_argument(
+        "--taylor_prune_ratio",
+        type=float,
+        default=TAYLOR_PRUNE_RATIO,
+        help=f"Override per-step Taylor pruning ratio (default {TAYLOR_PRUNE_RATIO}).",
+    )
 
 
 def configure_taylor_prune(graph: Graph, args, dataset_name: str) -> None:
@@ -75,9 +81,10 @@ def configure_taylor_prune(graph: Graph, args, dataset_name: str) -> None:
     if not enabled:
         return
     crit = (criterion or "taylor").strip().lower()
+    ratio = float(getattr(args, "taylor_prune_ratio", TAYLOR_PRUNE_RATIO))
     graph.use_taylor_prune = True
     graph.prune_criterion = crit
-    graph.taylor_prune_ratio = TAYLOR_PRUNE_RATIO
+    graph.taylor_prune_ratio = ratio
     graph.taylor_prune_ema = False
     graph.taylor_prune_ema_decay = TAYLOR_PRUNE_EMA_DECAY
     if getattr(args, "seed", None) is not None:
@@ -90,10 +97,10 @@ def configure_taylor_prune(graph: Graph, args, dataset_name: str) -> None:
         rng.manual_seed(int(args.seed))
         graph._prune_rng = rng
     args.imp_per_iterations = TAYLOR_PRUNE_EVERY
-    args.pruning_rate = TAYLOR_PRUNE_RATIO
+    args.pruning_rate = ratio
     print(
         f"{dataset_name.upper()} Matched-Retention Pruning enabled: "
-        f"criterion={crit}, every={TAYLOR_PRUNE_EVERY}, ratio={TAYLOR_PRUNE_RATIO}"
+        f"criterion={crit}, every={TAYLOR_PRUNE_EVERY}, ratio={ratio}"
     )
 
 
