@@ -62,6 +62,7 @@ def parse_args():
     parser.add_argument("--lr", type=float, default=0.1, help="AgentPrune learning rate.")
     parser.add_argument("--delta", type=float, default=0.1, help="Regularization margin for fixed masks.")
     parser.add_argument("--batch_size", type=int, default=1)
+    parser.add_argument("--eval_batch_size", type=int, default=None, help="Optional larger batch size during frozen evaluation.")
     parser.add_argument("--agent_names", nargs="+", type=str, default=["BenchmarkAgent"])
     parser.add_argument("--agent_nums", nargs="+", type=int, default=[4])
     parser.add_argument("--num_iterations", type=int, default=10,

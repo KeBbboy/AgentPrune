@@ -158,6 +158,9 @@ def _thinking_extra_body(model: str) -> Dict[str, Any]:
         * MiniMax-M3: >0 for adaptive, 0 for disabled
     """
     model_lower = (model or "").lower()
+    # Non-thinking Qwen2.5 models do not accept enable_thinking/thinking_budget.
+    if "qwen2.5" in model_lower:
+        return {}
     # Qwen3 / SiliconFlow path: enable_thinking + thinking_budget.
     if "qwen" in model_lower:
         body: Dict[str, Any] = {"enable_thinking": LLM_ENABLE_THINKING}
@@ -492,7 +495,10 @@ async def achat_qwen(model: str, msg: List[Dict], max_tokens: Optional[int] = No
                     "extra_body": _thinking_extra_body(model),
                 }
                 if max_tokens is not None:
-                    kwargs["max_tokens"] = int(max_tokens)
+                    req_max_tokens = int(max_tokens)
+                    if "qwen2.5" in (model or "").lower():
+                        req_max_tokens = min(req_max_tokens, 4096)
+                    kwargs["max_tokens"] = req_max_tokens
                 if temperature is not None:
                     kwargs["temperature"] = float(temperature)
                 completion = await client.chat.completions.create(**kwargs)
