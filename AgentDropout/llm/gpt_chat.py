@@ -181,12 +181,37 @@ def _thinking_extra_body(model: str) -> Dict[str, Any]:
         return {"thinking": {"type": thinking_type}}
     return {}
 
-_SEMA = asyncio.Semaphore(MAX_CONCURRENCY)
-_LLM_REQUEST_SEMAPHORE = _SEMA
-_LOCK = asyncio.Lock()
-_LLM_REQUEST_LOCK = _LOCK
+# Request throttling is shared by synchronous calls that each create their own
+# event loop.  asyncio.Semaphore and asyncio.Lock are bound to the loop that
+# first waits on them, so module-level asyncio primitives break in that setup.
+# Threading primitives remain valid across all temporary event loops.
+_SYNC_SEMA = threading.BoundedSemaphore(MAX_CONCURRENCY)
+_LLM_REQUEST_SEMAPHORE = _SYNC_SEMA
 _LAST_TS = 0.0
 _LAST_LLM_REQUEST_TS = _LAST_TS
+_LAST_TS_LOCK = threading.Lock()
+
+
+@asynccontextmanager
+async def _request_slot():
+    await asyncio.to_thread(_SYNC_SEMA.acquire)
+    try:
+        await asyncio.to_thread(_wait_slot_sync)
+        yield
+    finally:
+        _SYNC_SEMA.release()
+
+
+def _wait_slot_sync() -> None:
+    global _LAST_TS, _LAST_LLM_REQUEST_TS
+    if MIN_INTERVAL <= 0:
+        return
+    with _LAST_TS_LOCK:
+        wait = MIN_INTERVAL - (time.monotonic() - _LAST_TS)
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_TS = time.monotonic()
+        _LAST_LLM_REQUEST_TS = _LAST_TS
 
 
 @asynccontextmanager
@@ -222,18 +247,6 @@ def _run_async_from_sync(coro):
     if "error" in result:
         raise result["error"]
     return result.get("value")
-
-
-async def _wait_slot() -> None:
-    """Throttle calls so consecutive requests are spaced by MIN_INTERVAL seconds."""
-    global _LAST_TS
-    if MIN_INTERVAL <= 0:
-        return
-    async with _LOCK:
-        wait = MIN_INTERVAL - (time.monotonic() - _LAST_TS)
-        if wait > 0:
-            await asyncio.sleep(wait)
-        _LAST_TS = time.monotonic()
 
 
 # --- Message helpers ----------------------------------------------------------
@@ -486,8 +499,7 @@ async def achat_qwen(model: str, msg: List[Dict], max_tokens: Optional[int] = No
     messages = _normalize_openai_messages(msg)
     client = AsyncOpenAI(api_key=QWEN_KEY, base_url=QWEN_URL)
     try:
-        async with _SEMA:
-            await _wait_slot()
+        async with _request_slot():
             async with _timeout(1000):
                 kwargs: Dict[str, Any] = {
                     "model": model,
@@ -666,8 +678,7 @@ async def achat_mm(model: str, msg: List[Dict], max_tokens=None, temperature=Non
         thinking_text = ""
         answer_text = ""
         usage_obj = None
-        async with _SEMA:
-            await _wait_slot()
+        async with _request_slot():
             async with client.messages.stream(**kwargs) as stream:
                 async for event in stream:
                     etype = getattr(event, "type", None)
