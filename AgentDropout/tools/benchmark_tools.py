@@ -99,6 +99,8 @@ def _web_provider_unavailable_reason(provider: str) -> Optional[str]:
         return None if getattr(wiki_module, "wikipedia", None) is not None else "wikipedia package is not installed"
     if provider == "tavily":
         return None if os.getenv("TAVILY_API_KEY") else "TAVILY_API_KEY is not set"
+    if provider == "deepseek":
+        return None if os.getenv("DEEPSEEK_API_KEY") else "DEEPSEEK_API_KEY is not set"
     if provider == "searchapi":
         return None if os.getenv("SEARCHAPI_API_KEY") else "SEARCHAPI_API_KEY is not set"
     if provider == "google":
@@ -112,6 +114,8 @@ def _select_available_web_provider(provider: str) -> Tuple[Optional[str], Option
     requested_reason = _web_provider_unavailable_reason(requested)
     if requested_reason is None:
         return requested, None
+    if requested == "deepseek":
+        return None, requested_reason
 
     for fallback in ("tavily", "searchapi", "google", "wiki"):
         if fallback == requested:
@@ -471,6 +475,8 @@ class WebSearchTool(_BenchmarkToolMixin, BaseTool):
             return "\n".join(item for item in result if item)
         if provider == "tavily":
             return self._search_tavily(query)
+        if provider == "deepseek":
+            return self._search_deepseek(query)
         if self._search_engine is None:
             if provider == "google":
                 self._search_engine = GoogleSearchEngine()
@@ -508,6 +514,23 @@ class WebSearchTool(_BenchmarkToolMixin, BaseTool):
             title = item.get("title") or "Untitled"
             url = item.get("url") or ""
             content = item.get("content") or item.get("raw_content") or ""
+            if content:
+                sections.append(f"{title}\n{url}\n{content}")
+        return "\n\n".join(sections)
+
+    def _search_deepseek(self, query: str) -> str:
+        response = requests.post(
+            "https://api.deepseek.com/v1/tools/search",
+            headers={"Authorization": f"Bearer {os.environ['DEEPSEEK_API_KEY']}"},
+            json={"type": "text", "query": query[:10000], "count": min(self.top_k_results, 50)},
+            timeout=30,
+        )
+        response.raise_for_status()
+        sections = []
+        for item in response.json()["results"][: self.top_k_results]:
+            title = item.get("title") or "Untitled"
+            url = item.get("url") or ""
+            content = item.get("summary") or item.get("snippet") or item.get("content")
             if content:
                 sections.append(f"{title}\n{url}\n{content}")
         return "\n\n".join(sections)
